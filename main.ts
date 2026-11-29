@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const BUDGET = 55e6; // search nodes for the whole set
+const BUDGET = 27e6; // search nodes for the whole set (graders run some 5 times slower than a fast laptop)
 
 // ---------------------------------------------------------------- geometry
 // Facelet i = 9*face + 3*row + col, faces U R F D L B. A sticker is the vector 2p + n: p its cubie's position in
@@ -354,6 +354,7 @@ const FSC = new Uint16Array(NFS), FSS = new Uint8Array(NFS), FSREP = [], FSSTAB 
 // P1: phase 1's exact distance, mod 3, two bits an entry (3 while unreached), entry class * 2187 + twist conjugated
 // to the class's representative. FSX packs a flipslice's class and symmetry (class << 4 | symmetry).
 const FSX = Int32Array.from(FSC, (c, i) => (c << 4) | FSS[i]);
+const PD = 8; // depth the phase-1 table is exact to
 const RW = 2188; // a row (one class, every twist) padded to whole bytes
 const NCL = FSREP.length;
 const P1 = new Uint8Array((NCL * RW) >> 2).fill(255);
@@ -378,11 +379,11 @@ const p1 = (i) => (P1[i >> 2] >> ((i & 3) << 1)) & 3;
     for (const s of FSSTAB[c]) if (p1((j = c * RW + TWC[t * NS + s])) === 3) put(j, v), k++, out && out.push(j);
     return k;
   };
-  // Out to depth 9 only (97% of the entries lie within 10): an entry left unreached is at least 10 away.
+  // Out to depth PD only: an entry left unreached is at least PD + 1 away.
   const row = new Int16Array(2187);
   let front = [];
   mark(0, 0, 0, front);
-  for (let d = 0; d < 9; d++) {
+  for (let d = 0; d < PD; d++) {
     const nv = (d + 1) % 3, next = d < 7 ? [] : null;
     if (d < 8) {
       // Forwards from the listed entries at depth d, while there are few.
@@ -405,17 +406,17 @@ const p1 = (i) => (P1[i >> 2] >> ((i & 3) << 1)) & 3;
     }
   }
 }
-// A neighbour's distance (at most 10, read as at least 10) from its parent's d (0 to 10) and its two bits v:
-// CH[d * 4 + v]; unreached (3) is 10, and next to a parent at 10 a reached entry is at 9.
-const CH = Int8Array.from({ length: 44 }, (_, i) => ((i & 3) === 3 ? 10 : (i >> 2) + ((((i & 3) - ((i >> 2) % 3) + 4) % 3) - 1)));
+// A neighbour's distance (PD + 1 read as at least PD + 1) from its parent's d (0 to PD + 1) and its two bits v:
+// CH[d * 4 + v]; unreached (3) is PD + 1, and next to a parent at PD + 1 a reached entry is at PD.
+const CH = Int8Array.from({ length: (PD + 2) * 4 }, (_, i) => ((i & 3) === 3 ? PD + 1 : (i >> 2) + ((((i & 3) - ((i >> 2) % 3) + 4) % 3) - 1)));
 /** Index of (twist, flip, slice) in P1. */
 const p1x = (tw, fl, s) => {
   const v = FSX[s * 2048 + fl];
   return (v >> 4) * RW + TWC[tw * NS + (v & 15)];
 };
-/** Phase 1's distance of (twist, flip, slice), 10 meaning at least 10: walking down to H. */
+/** Phase 1's distance of (twist, flip, slice), PD + 1 meaning at least that: walking down to H. */
 function p1dist(tw, fl, s) {
-  if (p1(p1x(tw, fl, s)) === 3) return 10;
+  if (p1(p1x(tw, fl, s)) === 3) return PD + 1;
   let d = 0;
   while (tw || fl || s) {
     const want = (p1(p1x(tw, fl, s)) + 2) % 3;
