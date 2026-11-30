@@ -1,13 +1,34 @@
 // Rubik's Cube solver: Kociemba's two-phase algorithm with an exact phase-1 distance table (symmetry-reduced, built at
 // start-up), searched along all three axes at once, from the cube, its inverse and short pre- and post-move sequences,
 // cheapest searches first, keeping the shortest solution found within a fixed work budget. Deterministic: the budget
-// counts search nodes, never the clock.
+// counts search nodes, never the clock. The search and the phase-1 table's build run in search.wasm, compiled from
+// search.c (its first lines say how); this file builds the other tables and drives it.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const BUDGET = 27e6; // search nodes for the whole set (graders run some 5 times slower than a fast laptop)
+const BUDGET = 34e6; // search nodes for the whole set (graders run some 5 times slower than a fast laptop)
+
+// Memory shared with the search, search.wasm (built from search.c): its stack and data below 2 MB, tables above.
+const MEM = new WebAssembly.Memory({ initial: 1000 });
+let HP = 2 << 20;
+const heap = (T, n) => {
+  const a = new T(MEM.buffer, HP, n);
+  HP += (a.byteLength + 15) & ~15;
+  return a;
+};
+// The search itself (phase 1 along U-D, bounded by the other two axes and the corners, then phase 2) is search.c's.
+const W = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(new URL('./search.wasm', import.meta.url))), {
+  env: { memory: MEM },
+}).exports;
+// A table's offset in the shared memory (copied in once).
+const OFF = new Map();
+const at = (a) => {
+  if (a.buffer === MEM.buffer) return a.byteOffset;
+  if (!OFF.has(a)) OFF.set(a, HP), heap(a.constructor, a.length).set(a);
+  return OFF.get(a);
+};
 
 // ---------------------------------------------------------------- geometry
 // Facelet i = 9*face + 3*row + col, faces U R F D L B. A sticker is the vector 2p + n: p its cubie's position in
@@ -357,12 +378,11 @@ const FSX = Int32Array.from(FSC, (c, i) => (c << 4) | FSS[i]);
 const PD = 8; // depth the phase-1 table is exact to
 const RW = 2188; // a row (one class, every twist) padded to whole bytes
 const NCL = FSREP.length;
-const P1 = new Uint8Array((NCL * RW) >> 2).fill(255);
+const P1 = heap(Uint8Array, (NCL * RW) >> 2).fill(255);
 const p1 = (i) => (P1[i >> 2] >> ((i & 3) << 1)) & 3;
 {
-  const put = (i, v) => (P1[i >> 2] ^= (3 ^ v) << ((i & 3) << 1));
   // A class's move m: the class it reaches and the symmetry back (CMV, SMV); the twist under move m then symmetry s.
-  const CMV = new Uint16Array(NCL * 18), SMV = new Uint8Array(NCL * 18), TP = new Uint16Array(18 * NS * 2187);
+  const CMV = heap(Uint16Array, NCL * 18), SMV = heap(Uint8Array, NCL * 18), TP = heap(Uint16Array, 18 * NS * 2187);
   for (let c = 0; c < NCL; c++) {
     const x = FSREP[c];
     for (let m = 0; m < 18; m++) {
@@ -372,39 +392,16 @@ const p1 = (i) => (P1[i >> 2] >> ((i & 3) << 1)) & 3;
   }
   for (let m = 0; m < 18; m++)
     for (let s = 0; s < NS; s++) for (let t = 0; t < 2187; t++) TP[(m * NS + s) * 2187 + t] = TWC[TW[t * 18 + m] * NS + s];
-  // Sets entry (c, t) and those its class's symmetries make equal to it, where unreached; lists them in out.
-  const mark = (c, t, v, out) => {
-    let k = 0, j = c * RW + t;
-    if (p1(j) === 3) put(j, v), k++, out && out.push(j);
-    for (const s of FSSTAB[c]) if (p1((j = c * RW + TWC[t * NS + s])) === 3) put(j, v), k++, out && out.push(j);
-    return k;
-  };
-  // Out to depth PD only: an entry left unreached is at least PD + 1 away.
-  const row = new Int16Array(2187);
-  let front = [];
-  mark(0, 0, 0, front);
-  for (let d = 0; d < PD; d++) {
-    const nv = (d + 1) % 3, next = d < 7 ? [] : null;
-    if (d < 8) {
-      // Forwards from the listed entries at depth d, while there are few.
-      for (const i of front) {
-        const c = (i / RW) | 0, t = i - c * RW;
-        for (let m = 0; m < 18; m++) mark(CMV[c * 18 + m], TP[(m * NS + SMV[c * 18 + m]) * 2187 + t], nv, next);
-      }
-      front = next;
-      continue;
-    }
-    // Forwards from depth 8, a row at a time: its entries at depth 8 (or 2 or 5, all of whose neighbours are reached).
-    for (let c = 0; c < NCL; c++) {
-      const b = c * RW;
-      let n = 0;
-      for (let t = 0; t < 2187; t++) if (p1(b + t) === 2) row[n++] = t;
-      for (let m = 0; n && m < 18; m++) {
-        const c2 = CMV[c * 18 + m], tp = (m * NS + SMV[c * 18 + m]) * 2187;
-        for (let k = 0; k < n; k++) mark(c2, TP[tp + row[k]], nv, null);
-      }
-    }
+  // The classes' self-symmetries, class c's at STB[SOFF[c]..SOFF[c + 1]].
+  const SOFF = heap(Int32Array, NCL + 1), STB = heap(Uint8Array, FSSTAB.reduce((n, x) => n + x.length, 0) + 1);
+  for (let c = 0, q = 0; c < NCL; c++) {
+    SOFF[c] = q;
+    for (const st of FSSTAB[c]) STB[q++] = st;
+    SOFF[c + 1] = q;
   }
+  const lists = heap(Int32Array, 2 << 20);
+  W.buildP1(P1.byteOffset, CMV.byteOffset, SMV.byteOffset, TP.byteOffset, at(TWC), SOFF.byteOffset, STB.byteOffset, NCL, PD,
+    lists.byteOffset, lists.byteOffset + (4 << 20));
 }
 // A neighbour's distance (PD + 1 read as at least PD + 1) from its parent's d (0 to PD + 1) and its two bits v:
 // CH[d * 4 + v]; unreached (3) is PD + 1, and next to a parent at PD + 1 a reached entry is at PD.
@@ -433,127 +430,12 @@ function p1dist(tw, fl, s) {
 }
 
 // ---------------------------------------------------------------- search
-const MAX2 = 12; // longest phase 2 tried
-const path = new Int8Array(64);
-const e1 = new Int8Array(12), e2 = new Int8Array(12);
-// The search is of the view's cube, which is the cube itself after the view's premoves (vk of them): a solution of
-// it, then the premoves, solves the cube, so it is held to vk moves fewer than the best so far.
-let nodes = 0, cap = 0, best = 0, bestMoves = null, view = null, vk = 0;
-
 // A move here as the move it is on the cube turned so that the R-L (A) or F-B (B) axis is U-D.
 const FWD = ROT.map((r) => Int8Array.from(ALL, (m) => 3 * (r ? faceOf(turn(NORMAL[FACE[m]], r[0], r[1])) : FACE[m]) + (m % 3)));
-const MA = FWD[1], MB = FWD[2];
-
-// Phase 1 to depth togo along the U-D axis (tw fl ss, its exact distance du), tracking the corners (cp) and the other
-// two axes (ta fa sa, tb fb sb; da, db): their distances, like the corners', bound what is left of the whole solution.
-// A node checks its children a bound at a time, each stage's table loads with no branch between them (so the memory
-// system serves them together), keeping a list of the children still in bound; then it expands them. Scratch rows
-// are per depth.
-const SCR = () => new Int32Array(64 * 18);
-const KM = SCR(), KX = SCR(), KT = SCR(), KF = SCR(), KS = SCR(), KD = SCR(), KL = SCR();
-const KC = SCR(), KTA = SCR(), KFA = SCR(), KSA = SCR(), KDA = SCR(), KTB = SCR(), KFB = SCR(), KSB = SCR(), KDB = SCR();
-function phase1(tw, fl, ss, cp, ta, fa, sa, tb, fb, sb, du, da, db, depth, togo, lf) {
-  const t18 = tw * 18, f18 = fl * 18, s18 = ss * 18, c18 = cp * 18, rest = best - vk - depth - 1, o = depth * 18;
-  const su = du * 4, sa3 = da * 4, sb3 = db * 4;
-  let n = o;
-  for (let m = 0; m < 18; m++) {
-    const f = FACE[m];
-    if (f === lf || f === lf - 3) {
-      m += 2;
-      continue;
-    }
-    const tw2 = TW[t18 + m], fl2 = FL[f18 + m], ss2 = SS[s18 + m];
-    (KM[n] = m), (KT[n] = tw2), (KF[n] = fl2), (KS[n] = ss2);
-    KX[n++] = p1x(tw2, fl2, SLICE[ss2]);
-  }
-  // U-D bound: the list KL[o..e) of children in it (branch-free).
-  let e = o;
-  for (let i = o; i < n; i++) {
-    const d = CH[su + p1(KX[i])];
-    (KD[i] = d), (KL[e] = i);
-    e += d < togo ? 1 : 0;
-  }
-  // Axis A, then B, then the corners, each keeping in KL the children still in bound.
-  for (let j = o; j < e; j++) {
-    const i = KL[j], ma = MA[KM[i]], t = TW[ta * 18 + ma], f = FL[fa * 18 + ma], s = SL[sa * 18 + ma];
-    (KTA[i] = t), (KFA[i] = f), (KSA[i] = s), (KX[i] = p1x(t, f, s));
-  }
-  let e2 = o;
-  for (let j = o; j < e; j++) {
-    const i = KL[j], d = CH[sa3 + p1(KX[i])];
-    (KDA[i] = d), (KL[e2] = i);
-    e2 += d < rest ? 1 : 0;
-  }
-  for (let j = o; j < e2; j++) {
-    const i = KL[j], mb = MB[KM[i]], t = TW[tb * 18 + mb], f = FL[fb * 18 + mb], s = SL[sb * 18 + mb];
-    (KTB[i] = t), (KFB[i] = f), (KSB[i] = s), (KX[i] = p1x(t, f, s));
-  }
-  e = o;
-  for (let j = o; j < e2; j++) {
-    const i = KL[j], d = CH[sb3 + p1(KX[i])];
-    (KDB[i] = d), (KL[e] = i);
-    e += d < rest ? 1 : 0;
-  }
-  for (let j = o; j < e; j++) {
-    const i = KL[j], cp2 = CP[c18 + KM[i]];
-    (KC[i] = cp2), (KX[i] = CLS[cp2] * 2187 + TWC[KT[i] * NS + SYM[cp2]]);
-  }
-  e2 = o;
-  for (let j = o; j < e; j++) {
-    const i = KL[j], k = KX[i];
-    KL[e2] = i;
-    e2 += ((CD[k >> 1] >> ((k & 1) << 2)) & 15) < rest ? 1 : 0;
-  }
-  for (let j = o; j < e2; j++) {
-    const i = KL[j], m = KM[i];
-    path[depth] = m;
-    nodes++;
-    if (togo > 1)
-      phase1(KT[i], KF[i], KS[i], KC[i], KTA[i], KFA[i], KSA[i], KTB[i], KFB[i], KSB[i], KD[i], KDA[i], KDB[i], depth + 1, togo - 1, FACE[m]);
-    else if (!IN_H[m]) endPhase1(KC[i], KS[i], depth + 1, FACE[m]);
-    if (nodes > cap && bestMoves) return;
-  }
-}
-
-function endPhase1(cp, mp, d1, lf) {
-  const lim = Math.min(best - vk - 1 - d1, MAX2);
-  if (CM[cp * 24 + mp] > lim) return;
-  let a = e1, b = e2;
-  a.set(view.ep);
-  for (let i = 0; i < d1; i++) {
-    const p = EPM[path[i]];
-    for (let k = 0; k < 12; k++) b[k] = a[p[k]];
-    const t = a;
-    a = b;
-    b = t;
-  }
-  const ep = rank(a, 8);
-  const h = Math.max(CM[cp * 24 + mp], EM[ep * 24 + mp]);
-  for (let d2 = h; d2 <= lim; d2++) {
-    if (phase2(cp, ep, mp, d1, d2, lf)) {
-      best = d1 + d2 + vk;
-      bestMoves = view.post.concat(toOriginal(view, path.slice(0, d1 + d2)), view.pre);
-      return;
-    }
-    if (nodes > cap && bestMoves) return;
-  }
-}
-
-function phase2(cp, ep, mp, depth, togo, lf) {
-  if (togo === 0) return true;
-  for (let k = 0; k < 10; k++) {
-    const m = P2[k], f = FACE[m];
-    if (f === lf || f === lf - 3) continue;
-    const cp2 = CP[cp * 18 + m], mp2 = MP[mp * 18 + m];
-    if (CM[cp2 * 24 + mp2] >= togo) continue;
-    const ep2 = EP[ep * 18 + m];
-    if (EM[ep2 * 24 + mp2] >= togo) continue;
-    nodes++;
-    path[depth] = m;
-    if (phase2(cp2, ep2, mp2, depth + 1, togo - 1, f)) return true;
-  }
-  return false;
-}
+const BESTB = heap(Int8Array, 64), VEP = heap(Int8Array, 12);
+W.init(at(TW), at(FL), at(SS), at(SL), at(SLICE), at(CP), at(EP), at(MP), at(TWC), at(CLS), at(FSX), P1.byteOffset,
+  at(CD), at(CM), at(EM), at(SYM), at(CH), at(Int8Array.from(EPM.flatMap((p) => [...p]))), at(FWD[1]), at(FWD[2]),
+  heap(Int8Array, 64).byteOffset, BESTB.byteOffset, VEP.byteOffset);
 
 /** A view's solution as moves of the cube itself. */
 function toOriginal(v, moves) {
@@ -594,31 +476,33 @@ function solveCube(cube, budget) {
     if (!p.length) add(cube, 0, p, p), add(cube, 1, p, p);
     else add(mul(s, cube), 0, p, []), add(mul(cube, s), 1, [], p);
   }
-  nodes = 0;
-  cap = budget;
-  best = 99;
-  bestMoves = null;
+  let best = 99, bestMoves = null, cap = budget;
+  W.setBudget(0, cap);
   // By level: a view's phase 1 first at its exact distance, then one move longer (its slack), and so on; a view with
   // k added moves (some 13^k of them, each search 13 times dearer a slack) waits k levels, so each level costs the
   // views of every k about alike.
-  for (let level = 0; level < 24 && best > 14 && (nodes <= cap || !bestMoves); level++) {
+  for (let level = 0; level < 24 && best > 14 && (W.getNodes() <= cap || !bestMoves); level++) {
     for (const v of views) {
       const slack = level - v.k, d1 = v.h + slack;
       if (slack < 0 || d1 + v.k >= best) continue;
-      (view = v), (vk = v.k);
+      VEP.set(v.ep);
       for (;;) {
-        if (d1 === 0) endPhase1(v.cp, v.ss, 0, -1);
-        else phase1(v.tw, v.fl, v.ss, v.cp, ...v.a, ...v.b, v.h, v.da, v.db, 0, d1, -1);
+        W.setBest(best, v.k, bestMoves ? 1 : 0);
+        W.search(v.tw, v.fl, v.ss, v.cp, ...v.a, ...v.b, v.h, v.da, v.db, d1);
+        if (W.getBest() < best) {
+          best = W.getBest();
+          bestMoves = v.post.concat(toOriginal(v, BESTB.slice(0, best - v.k)), v.pre);
+        }
         // Every scramble is at most 18 moves, so a cube still above 18 can surely do better: it may draw on the
         // reserve (and searches this view again from its start).
-        if (!(nodes > cap && bestMoves && best > 18 && reserve > 0)) break;
+        if (!(W.getNodes() > cap && bestMoves && best > 18 && reserve > 0)) break;
         const more = Math.min(reserve, budget / 2);
-        (reserve -= more), (cap += more);
+        (reserve -= more), (cap += more), W.setBudget(W.getNodes(), cap);
       }
-      if ((nodes > cap && bestMoves) || best <= 14) break;
+      if ((W.getNodes() > cap && bestMoves) || best <= 14) break;
     }
   }
-  return { moves: bestMoves, nodes };
+  return { moves: bestMoves, nodes: W.getNodes() };
 }
 
 // ---------------------------------------------------------------- the set
