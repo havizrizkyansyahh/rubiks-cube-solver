@@ -1,8 +1,8 @@
 // Rubik's Cube solver: Kociemba's two-phase algorithm with an exact phase-1 distance table (symmetry-reduced, built at
 // start-up), searched along all three axes at once, from the cube, its inverse and short pre- and post-move sequences,
 // cheapest searches first, keeping the shortest solution found within a fixed work budget. Deterministic: the budget
-// counts search nodes, never the clock. The search and the phase-1 table's build run in search.wasm, compiled from
-// search.c (its first lines say how); this file builds the other tables and drives it.
+// counts search nodes, never the clock. The search and the builds of the three largest tables run in search.wasm,
+// compiled from search.c (its first lines say how); this file builds the rest and drives it.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -11,7 +11,7 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const BUDGET = 34e6; // search nodes for the whole set (graders run some 5 times slower than a fast laptop)
 
 // Memory shared with the search, search.wasm (built from search.c): its stack and data below 2 MB, tables above.
-const MEM = new WebAssembly.Memory({ initial: 1000 });
+const MEM = new WebAssembly.Memory({ initial: 1250 });
 let HP = 2 << 20;
 const heap = (T, n) => {
   const a = new T(MEM.buffer, HP, n);
@@ -55,6 +55,10 @@ const turn = (q, a, s) => {
 const CF = [[8, 9, 20], [6, 18, 38], [0, 36, 47], [2, 45, 11], [29, 26, 15], [27, 44, 24], [33, 53, 42], [35, 17, 51]];
 const EF = [[5, 10], [7, 19], [3, 37], [1, 46], [32, 16], [28, 25], [30, 43], [34, 52], [23, 12], [21, 41], [50, 39], [48, 14]];
 const fc = (i) => (i / 9) | 0;
+// A corner's colours (its U/D one first, then clockwise) to the corner; an edge's to the edge * 2 + its flip.
+const CK = new Int8Array(216), EK = new Int8Array(36);
+CF.forEach((t, j) => (CK[fc(t[0]) * 36 + fc(t[1]) * 6 + fc(t[2])] = j));
+EF.forEach((t, j) => ((EK[fc(t[0]) * 6 + fc(t[1])] = 2 * j), (EK[fc(t[1]) * 6 + fc(t[0])] = 2 * j + 1)));
 
 /** Facelet colours (face numbers) to a cube {cp, co, ep, eo}. */
 function fromColours(F) {
@@ -62,16 +66,12 @@ function fromColours(F) {
   for (let i = 0; i < 8; i++) {
     let o = 0;
     while (F[CF[i][o]] % 3) o++;
-    const a = F[CF[i][o]], b = F[CF[i][(o + 1) % 3]], d = F[CF[i][(o + 2) % 3]];
-    c.cp[i] = CF.findIndex((t) => fc(t[0]) === a && fc(t[1]) === b && fc(t[2]) === d);
+    c.cp[i] = CK[F[CF[i][o]] * 36 + F[CF[i][(o + 1) % 3]] * 6 + F[CF[i][(o + 2) % 3]]];
     c.co[i] = o;
   }
   for (let i = 0; i < 12; i++) {
-    const a = F[EF[i][0]], b = F[EF[i][1]];
-    let j = EF.findIndex((t) => fc(t[0]) === a && fc(t[1]) === b), o = 0;
-    if (j < 0) (j = EF.findIndex((t) => fc(t[0]) === b && fc(t[1]) === a)), (o = 1);
-    c.ep[i] = j;
-    c.eo[i] = o;
+    const k = EK[F[EF[i][0]] * 6 + F[EF[i][1]]];
+    (c.ep[i] = k >> 1), (c.eo[i] = k & 1);
   }
   return c;
 }
@@ -117,9 +117,12 @@ const BACK = ROT.map((r) => {
   for (let f = 0; f < 6; f++) back[r ? faceOf(turn(NORMAL[f], r[0], r[1])) : f] = f;
   return back;
 });
+// Rotation r as facelet i's new place RP[r][i] and colour f's new colour RC[r][f].
+const RP = ROT.map((r) => r && Int8Array.from({ length: 54 }, (_, i) => AT[vkey(turn(sticker(i), r[0], r[1]))]));
+const RC = ROT.map((r) => r && Int8Array.from(NORMAL, (n) => faceOf(turn(n, r[0], r[1]))));
 function rotate(c, r) {
-  const [a, s] = ROT[r], F = toColours(c), G = [];
-  for (let i = 0; i < 54; i++) G[AT[vkey(turn(sticker(i), a, s))]] = faceOf(turn(NORMAL[F[i]], a, s));
+  const F = toColours(c), G = [], p = RP[r], q = RC[r];
+  for (let i = 0; i < 54; i++) G[p[i]] = q[F[i]];
   return fromColours(G);
 }
 
@@ -301,80 +304,43 @@ for (let x = 0; x < 40320; x++) {
   }
   STAB.push(st);
 }
+// Scratch for the builds below (search.c's buildCD, buildFS and buildP1), one after another.
+const SCR = heap(Uint8Array, 20 << 20);
+// Class c's self-symmetries, packed for search.c: list[off[c]..off[c + 1]].
+function packStab(stab) {
+  const off = heap(Int32Array, stab.length + 1), list = heap(Uint8Array, stab.reduce((n, x) => n + x.length, 0) + 1);
+  for (let c = 0, q = 0; c < stab.length; c++) {
+    off[c] = q;
+    for (const s of stab[c]) list[q++] = s;
+    off[c + 1] = q;
+  }
+  return [off.byteOffset, list.byteOffset];
+}
 // The corners' distance to solved (every corner permutation and twist), by class and twist conjugated to it: CD packs
 // two entries a byte.
 const NC = REP.length;
-const CD = new Uint8Array(((NC * 2187) >> 1) + 1);
-{
-  const cd = new Uint8Array(NC * 2187).fill(255);
-  // Sets an entry and those its class's symmetries make equal to it; counts the ones new.
-  const set = (c, t, d) => {
-    let k = 0;
-    if (cd[c * 2187 + t] === 255) (cd[c * 2187 + t] = d), k++;
-    for (const s of STAB[c]) {
-      const j = c * 2187 + TWC[t * NS + s];
-      if (cd[j] === 255) (cd[j] = d), k++;
-    }
-    return k;
-  };
-  set(0, 0, 0);
-  for (let d = 0, done = 1, grew = 1; grew; d++) {
-    const back = done > (NC * 2187) / 4;
-    grew = 0;
-    for (let i = 0; i < NC * 2187; i++) {
-      if (back ? cd[i] !== 255 : cd[i] !== d) continue;
-      const c = (i / 2187) | 0, t = i - c * 2187, r = REP[c];
-      for (let m = 0; m < 18; m++) {
-        const cp = CP[r * 18 + m], j = CLS[cp] * 2187 + TWC[TW[t * 18 + m] * NS + SYM[cp]];
-        if (back) {
-          if (cd[j] === d) {
-            grew += set(c, t, d + 1);
-            break;
-          }
-        } else if (cd[j] === 255) {
-          const c2 = (j / 2187) | 0;
-          grew += set(c2, j - c2 * 2187, d + 1);
-        }
-      }
-    }
-    done += grew;
-  }
-  for (let i = 0; i < NC * 2187; i++) CD[i >> 1] |= cd[i] << ((i & 1) << 2);
-}
+const CD = heap(Uint8Array, ((NC * 2187) >> 1) + 1);
+W.buildCD(SCR.byteOffset, CD.byteOffset, at(CP), at(CLS), at(SYM), at(Uint16Array.from(REP)), at(TW), at(TWC),
+  ...packStab(STAB), NC);
 
-// Flip and slice up to symmetry: FSC the class, FSS the symmetry taking it to the class's representative.
+// Flip and slice up to symmetry: FSX packs a flipslice's class and the symmetry taking it to the class's representative
+// (class << 4 | symmetry); FSREP the representatives, FSSTAB their self-symmetries.
 const NFS = 495 * 2048; // flipslice: slice * 2048 + flip
-const FSC = new Uint16Array(NFS), FSS = new Uint8Array(NFS), FSREP = [], FSSTAB = [];
+const FSX = heap(Int32Array, NFS), FSREP = [], FSSTAB = [];
 {
-  // A breadth-first tree over flipslice gives each symmetry's conjugate in one pass; the least conjugate represents.
-  const ord = new Int32Array(NFS), par = new Int32Array(NFS), pm = new Uint8Array(NFS), seen = new Uint8Array(NFS);
-  let qt = 1;
-  seen[0] = 1;
-  for (let qh = 0; qh < qt; qh++) {
-    const x = ord[qh], sl = x >> 11, fl = x & 2047;
-    for (let m = 0; m < 18; m++) {
-      const y = SL[sl * 18 + m] * 2048 + FL[fl * 18 + m];
-      if (!seen[y]) (seen[y] = 1), (ord[qt++] = y), (par[y] = x), (pm[y] = m);
-    }
-  }
-  const least = Int32Array.from({ length: NFS }, (_, x) => x), cs = new Int32Array(NFS), self = new Map([[0, []]]);
-  for (let s = 1; s < NS; s++) {
-    self.get(0).push(s);
-    for (let k = 1; k < NFS; k++) {
-      const y = ord[k], cx = cs[par[y]], mm = MU[s][pm[y]];
-      const v = (cs[y] = SL[(cx >> 11) * 18 + mm] * 2048 + FL[(cx & 2047) * 18 + mm]);
-      if (v < least[y]) (least[y] = v), (FSS[y] = s);
-      if (v === y) self.has(y) ? self.get(y).push(s) : self.set(y, [s]);
-    }
-  }
-  for (let x = 0; x < NFS; x++) {
-    if (least[x] === x) (FSC[x] = FSREP.length), FSREP.push(x), FSSTAB.push(self.get(x) ?? []);
-    else FSC[x] = FSC[least[x]];
+  // Scratch: the tree's order, parents, least conjugates, conjugates, then self-symmetries, moves and representatives.
+  const b = SCR.byteOffset, n = NFS, mu = at(Int8Array.from(MU.flatMap((m) => [...m])));
+  const self = new Uint16Array(MEM.buffer, b + 16 * n, n), reps = new Int32Array(MEM.buffer, b + 19 * n, 1 << 16);
+  const nc = W.buildFS(FSX.byteOffset, reps.byteOffset, self.byteOffset, at(SL), at(FL), mu, b, b + 4 * n, b + 18 * n,
+    b + 8 * n, b + 12 * n);
+  for (let c = 0; c < nc; c++) {
+    const st = [];
+    for (let s = 1; s < NS; s++) if ((self[reps[c]] >> s) & 1) st.push(s);
+    FSREP.push(reps[c]), FSSTAB.push(st);
   }
 }
 // P1: phase 1's exact distance, mod 3, two bits an entry (3 while unreached), entry class * 2187 + twist conjugated
-// to the class's representative. FSX packs a flipslice's class and symmetry (class << 4 | symmetry).
-const FSX = Int32Array.from(FSC, (c, i) => (c << 4) | FSS[i]);
+// to the class's representative.
 const PD = 8; // depth the phase-1 table is exact to
 const RW = 2188; // a row (one class, every twist) padded to whole bytes
 const NCL = FSREP.length;
@@ -386,22 +352,14 @@ const p1 = (i) => (P1[i >> 2] >> ((i & 3) << 1)) & 3;
   for (let c = 0; c < NCL; c++) {
     const x = FSREP[c];
     for (let m = 0; m < 18; m++) {
-      const y = SL[(x >> 11) * 18 + m] * 2048 + FL[(x & 2047) * 18 + m];
-      (CMV[c * 18 + m] = FSC[y]), (SMV[c * 18 + m] = FSS[y]);
+      const v = FSX[SL[(x >> 11) * 18 + m] * 2048 + FL[(x & 2047) * 18 + m]];
+      (CMV[c * 18 + m] = v >> 4), (SMV[c * 18 + m] = v & 15);
     }
   }
   for (let m = 0; m < 18; m++)
     for (let s = 0; s < NS; s++) for (let t = 0; t < 2187; t++) TP[(m * NS + s) * 2187 + t] = TWC[TW[t * 18 + m] * NS + s];
-  // The classes' self-symmetries, class c's at STB[SOFF[c]..SOFF[c + 1]].
-  const SOFF = heap(Int32Array, NCL + 1), STB = heap(Uint8Array, FSSTAB.reduce((n, x) => n + x.length, 0) + 1);
-  for (let c = 0, q = 0; c < NCL; c++) {
-    SOFF[c] = q;
-    for (const st of FSSTAB[c]) STB[q++] = st;
-    SOFF[c + 1] = q;
-  }
-  const lists = heap(Int32Array, 2 << 20);
-  W.buildP1(P1.byteOffset, CMV.byteOffset, SMV.byteOffset, TP.byteOffset, at(TWC), SOFF.byteOffset, STB.byteOffset, NCL, PD,
-    lists.byteOffset, lists.byteOffset + (4 << 20));
+  W.buildP1(P1.byteOffset, CMV.byteOffset, SMV.byteOffset, TP.byteOffset, at(TWC), ...packStab(FSSTAB), NCL, PD,
+    SCR.byteOffset, SCR.byteOffset + (8 << 20));
 }
 // A neighbour's distance (PD + 1 read as at least PD + 1) from its parent's d (0 to PD + 1) and its two bits v:
 // CH[d * 4 + v]; unreached (3) is PD + 1, and next to a parent at PD + 1 a reached entry is at PD.
@@ -437,44 +395,50 @@ W.init(at(TW), at(FL), at(SS), at(SL), at(SLICE), at(CP), at(EP), at(MP), at(TWC
   at(CD), at(CM), at(EM), at(SYM), at(CH), at(Int8Array.from(EPM.flatMap((p) => [...p]))), at(FWD[1]), at(FWD[2]),
   heap(Int8Array, 64).byteOffset, BESTB.byteOffset, VEP.byteOffset);
 
-/** A view's solution as moves of the cube itself. */
-function toOriginal(v, moves) {
+/** A view's solution as moves of the cube itself (r its axis, inv whether it is inverted). */
+function toOriginal(r, inv, moves) {
   let out = Array.from(moves);
-  if (v.inv) out = out.reverse().map((m) => m - (m % 3) + 2 - (m % 3));
-  return out.map((m) => 3 * BACK[v.r][FACE[m]] + (m % 3));
+  if (inv) out = out.reverse().map((m) => m - (m % 3) + 2 - (m % 3));
+  return out.map((m) => 3 * BACK[r][FACE[m]] + (m % 3));
 }
 
-const PRE = 2; // longest premove sequence
+const PRE = 3; // longest premove sequence
+// Every canonical move sequence of up to PRE moves (SEQS), and each as a cube (SEQC).
+const SEQS = [[]], SEQC = [SOLVED];
+for (let k = 0; k < SEQS.length; k++) {
+  const p = SEQS[k], lf = p.length ? FACE[p[p.length - 1]] : -1;
+  if (p.length < PRE)
+    for (let m = 0; m < 18; m++)
+      if (FACE[m] !== lf && FACE[m] !== lf - 3) SEQS.push(p.concat(m)), SEQC.push(mul(SEQC[k], MOVE[m]));
+}
+// The views of the cube being solved, NF ints a view in VW: axis, inverted, added moves k, sequence, the sequence's
+// side (0 before the view's solution, 1 after), then its search's arguments (twist, flip, slice, corners; the other
+// axes' twist, flip and slice; the three axes' phase-1 distances); and its edges, 12 bytes a view in VE. Reused from
+// cube to cube: thousands of views a cube, kept as objects, would pile up in the heap.
+const NF = 18, VW = new Int32Array(SEQS.length * 6 * NF), VE = new Int8Array(SEQS.length * 6 * 12);
 function solveCube(cube, budget) {
   // Views, each a cube whose solution, with a few moves added, solves this one. A view along an axis solves its cube
   // as phase 1 then that axis's H: the cube itself and its inverse, along each of the three axes; then, for every
   // short move sequence P (canonical, up to PRE moves), the cube after P then this cube (its solution, then P, solves
   // this one: a G1 stretch before P) and, inverted, this cube then P (P, then the inverse view's solution: a G1
   // stretch after P).
-  const views = [], seqs = [[]];
-  for (let k = 0; k < seqs.length; k++) {
-    const p = seqs[k], lf = p.length ? FACE[p[p.length - 1]] : -1;
-    if (p.length < PRE) for (let m = 0; m < 18; m++) if (FACE[m] !== lf && FACE[m] !== lf - 3) seqs.push(p.concat(m));
-  }
-  const add = (x, inv, pre, post) => {
+  let nv = 0;
+  const add = (x, inv, q, side) => {
+    const p = SEQS[q], m = p.length ? p[side ? p.length - 1 : 0] : -1;
     for (let r = 0; r < 3; r++) {
       // A sequence whose move next to the G1 stretch is in that axis's H only lengthens the stretch: done already.
-      if ((pre.length && IN_H[FWD[r][pre[0]]]) || (post.length && IN_H[FWD[r][post[post.length - 1]]])) continue;
+      if (m >= 0 && IN_H[FWD[r][m]]) continue;
       const c = r ? rotate(x, r) : x, d = inv ? inverse(c) : c, a = rotate(d, 1), b = rotate(d, 2);
-      const tw = twistOf(d), fl = flipOf(d), ss = sliceOf(d);
-      const ax = (y) => [twistOf(y), flipOf(y), SLICE[sliceOf(y)]];
-      const [ta, fa, sa] = ax(a), [tb, fb, sb] = ax(b);
-      views.push({
-        r, inv, pre, post, k: pre.length + post.length, tw, fl, ss, cp: cpermOf(d), ep: Int8Array.from(d.ep),
-        h: p1dist(tw, fl, SLICE[ss]), a: [ta, fa, sa], b: [tb, fb, sb], da: p1dist(ta, fa, sa), db: p1dist(tb, fb, sb),
-      });
+      const tw = twistOf(d), fl = flipOf(d), ss = sliceOf(d), ta = twistOf(a), fa = flipOf(a), sa = SLICE[sliceOf(a)];
+      const tb = twistOf(b), fb = flipOf(b), sb = SLICE[sliceOf(b)];
+      VW.set([r, inv, p.length, q, side, tw, fl, ss, cpermOf(d), ta, fa, sa, tb, fb, sb, p1dist(tw, fl, SLICE[ss]),
+        p1dist(ta, fa, sa), p1dist(tb, fb, sb)], nv * NF);
+      VE.set(d.ep, nv++ * 12);
     }
   };
-  for (const p of seqs) {
-    let s = SOLVED;
-    for (const m of p) s = mul(s, MOVE[m]);
-    if (!p.length) add(cube, 0, p, p), add(cube, 1, p, p);
-    else add(mul(s, cube), 0, p, []), add(mul(cube, s), 1, [], p);
+  for (let q = 0; q < SEQS.length; q++) {
+    if (!q) add(cube, 0, q, 0), add(cube, 1, q, 0);
+    else add(mul(SEQC[q], cube), 0, q, 0), add(mul(cube, SEQC[q]), 1, q, 1);
   }
   let best = 99, bestMoves = null, cap = budget;
   W.setBudget(0, cap);
@@ -482,16 +446,19 @@ function solveCube(cube, budget) {
   // k added moves (some 13^k of them, each search 13 times dearer a slack) waits k levels, so each level costs the
   // views of every k about alike.
   for (let level = 0; level < 24 && best > 14 && (W.getNodes() <= cap || !bestMoves); level++) {
-    for (const v of views) {
-      const slack = level - v.k, d1 = v.h + slack;
-      if (slack < 0 || d1 + v.k >= best) continue;
-      VEP.set(v.ep);
+    for (let j = 0; j < nv; j++) {
+      const o = j * NF, k = VW[o + 2], slack = level - k, d1 = VW[o + 15] + slack;
+      if (slack < 0 || d1 + k >= best) continue;
+      for (let e = 0; e < 12; e++) VEP[e] = VE[j * 12 + e];
       for (;;) {
-        W.setBest(best, v.k, bestMoves ? 1 : 0);
-        W.search(v.tw, v.fl, v.ss, v.cp, ...v.a, ...v.b, v.h, v.da, v.db, d1);
+        W.setBest(best, k, bestMoves ? 1 : 0);
+        const a = o + 5;
+        W.search(VW[a], VW[a + 1], VW[a + 2], VW[a + 3], VW[a + 4], VW[a + 5], VW[a + 6], VW[a + 7], VW[a + 8],
+          VW[a + 9], VW[a + 10], VW[a + 11], VW[a + 12], d1);
         if (W.getBest() < best) {
           best = W.getBest();
-          bestMoves = v.post.concat(toOriginal(v, BESTB.slice(0, best - v.k)), v.pre);
+          const p = SEQS[VW[o + 3]], mid = toOriginal(VW[o], VW[o + 1], BESTB.slice(0, best - k));
+          bestMoves = VW[o + 4] ? p.concat(mid) : mid.concat(p);
         }
         // Every scramble is at most 18 moves, so a cube still above 18 can surely do better: it may draw on the
         // reserve (and searches this view again from its start).

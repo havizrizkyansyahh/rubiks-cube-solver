@@ -1,9 +1,11 @@
 // The solver's search, compiled to WebAssembly (search.wasm): phase 1 along the U-D axis with the other two axes and
-// the corners bounding the whole solution, then phase 2 in H; and the build of phase 1's distance table. Tables live in
-// the memory main.ts shares with it; init() is given their offsets. Built with clang (wasm32) and LLVM's wasm-ld:
+// the corners bounding the whole solution, then phase 2 in H; and the builds of phase 1's distance table, the corners'
+// distance table and the flip-slice symmetry classes. Tables live in the memory main.ts shares with it; init() is given
+// their offsets. Built with clang (wasm32) and LLVM's wasm-ld:
 //   clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry -Wl,--import-memory -Wl,-z,stack-size=1048576
 //     -Wl,--export=init -Wl,--export=setBest -Wl,--export=setBudget -Wl,--export=getBest -Wl,--export=getHave
-//     -Wl,--export=getNodes -Wl,--export=search -Wl,--export=buildP1 -o search.wasm search.c
+//     -Wl,--export=getNodes -Wl,--export=search -Wl,--export=buildP1 -Wl,--export=buildCD -Wl,--export=buildFS
+//     -o search.wasm search.c
 typedef unsigned short u16;
 typedef unsigned char u8;
 typedef signed char i8;
@@ -147,6 +149,12 @@ void phase1(int tw, int fl, int ss, int cp, int ta, int fa, int sa, int tb, int 
     KL[e2] = i;
     e2 += ((CD[k >> 1] >> ((k & 1) << 2)) & 15) < rest;
   }
+  // Children closest to H on all three axes first: a solution, if there is one, tends to be met sooner.
+  for (int j = o + 1; j < e2; j++) {
+    int i = KL[j], key = KD[i] + KDA[i] + KDB[i], q = j - 1;
+    for (; q >= o && KD[KL[q]] + KDA[KL[q]] + KDB[KL[q]] > key; q--) KL[q + 1] = KL[q];
+    KL[q + 1] = i;
+  }
   for (int j = o; j < e2; j++) {
     int i = KL[j], m = KM[i];
     PATH[depth] = m;
@@ -227,6 +235,83 @@ void buildP1(u8 *P, const u16 *CMV, const u8 *SMV, const u16 *TP, const u16 *twc
       }
     }
   }
+}
+
+// The corners' distance to solved, by corner permutation class c (representative rep[c], self-symmetries at
+// stb[soff[c]..soff[c + 1]]) and twist conjugated to it: cd, a byte an entry (scratch), packed two to a byte into out.
+// Forwards from each depth's entries, then, once a quarter is reached, backwards.
+static u8 *CDB;
+static int cdset(int c, int t, int d) {
+  int k = 0, j = c * 2187 + t;
+  if (CDB[j] == 255) CDB[j] = d, k++;
+  for (int q = SOFF[c]; q < SOFF[c + 1]; q++)
+    if (CDB[j = c * 2187 + BTWC[t * NS + STB[q]]] == 255) CDB[j] = d, k++;
+  return k;
+}
+void buildCD(u8 *cd, u8 *out, const u16 *cpm, const u16 *cls, const u8 *sym, const u16 *rep, const u16 *tw,
+             const u16 *twc, const int *soff, const u8 *stb, int nc) {
+  CDB = cd, BTWC = twc, SOFF = soff, STB = stb;
+  const int n = nc * 2187;
+  for (int i = 0; i < n; i++) cd[i] = 255;
+  cdset(0, 0, 0);
+  for (int d = 0, done = 1, grew = 1; grew; d++) {
+    const int back = done > n / 4;
+    grew = 0;
+    for (int i = 0; i < n; i++) {
+      if (back ? cd[i] != 255 : cd[i] != d) continue;
+      const int c = i / 2187, t = i - c * 2187, r = rep[c];
+      for (int m = 0; m < 18; m++) {
+        const int cp = cpm[r * 18 + m], j = cls[cp] * 2187 + twc[tw[t * 18 + m] * NS + sym[cp]];
+        if (back) {
+          if (cd[j] == d) {
+            grew += cdset(c, t, d + 1);
+            break;
+          }
+        } else if (cd[j] == 255) {
+          const int c2 = j / 2187;
+          grew += cdset(c2, j - c2 * 2187, d + 1);
+        }
+      }
+    }
+    done += grew;
+  }
+  for (int i = 0; i < n; i += 2) out[i >> 1] = cd[i] | (i + 1 < n ? cd[i + 1] << 4 : 0);
+}
+
+// Flip and slice (slice * 2048 + flip) up to the 16 symmetries (move m under symmetry s is mu[s * 18 + m]): fsx the
+// class << 4 | the symmetry taking it to the class's representative (its least conjugate), reps the representatives,
+// self each one's self-symmetries (bit s). A breadth-first tree (ord, parent par, move pm) gives each symmetry's
+// conjugates (cs) in one pass; least (least conjugate << 4 | its symmetry) is scratch. Returns the number of classes.
+int buildFS(int *fsx, int *reps, u16 *self, const u16 *sl, const u16 *fl, const i8 *mu, int *ord, int *par, u8 *pm,
+            int *least, int *cs) {
+  const int n = 495 * 2048;
+  for (int x = 0; x < n; x++) par[x] = -1, least[x] = x << 4, self[x] = 0;
+  par[0] = 0, ord[0] = 0, cs[0] = 0;
+  int qt = 1;
+  for (int qh = 0; qh < qt; qh++) {
+    const int x = ord[qh], s18 = (x >> 11) * 18, f18 = (x & 2047) * 18;
+    for (int m = 0; m < 18; m++) {
+      const int y = sl[s18 + m] * 2048 + fl[f18 + m];
+      if (par[y] < 0) par[y] = x, pm[y] = m, ord[qt++] = y;
+    }
+  }
+  self[0] = 0xfffe;
+  for (int s = 1; s < NS; s++) {
+    const i8 *mm = mu + s * 18;
+    for (int k = 1; k < n; k++) {
+      const int y = ord[k], cx = cs[par[y]], m = mm[pm[y]];
+      const int v = cs[y] = sl[(cx >> 11) * 18 + m] * 2048 + fl[(cx & 2047) * 18 + m];
+      if (v < least[y] >> 4) least[y] = v << 4 | s;
+      if (v == y) self[y] |= 1 << s;
+    }
+  }
+  int nc = 0;
+  for (int x = 0; x < n; x++) {
+    const int lv = least[x] >> 4;
+    if (lv == x) fsx[x] = nc << 4, reps[nc++] = x;
+    else fsx[x] = (fsx[lv] & ~15) | (least[x] & 15);
+  }
+  return nc;
 }
 
 // One view's search at phase-1 depth d1 (0: straight to phase 2).
