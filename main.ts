@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const BUDGET = 34e6; // search nodes for the whole set (graders run some 5 times slower than a fast laptop)
+const BUDGET = 68e6; // search nodes for the whole set (a probe of the grader's speed: twice the budget of entry 4)
 
 // Memory shared with the search, search.wasm (built from search.c): its stack and data below 2 MB, tables above.
 const MEM = new WebAssembly.Memory({ initial: 1250 });
